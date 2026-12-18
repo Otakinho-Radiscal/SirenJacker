@@ -1,0 +1,13 @@
+*.iso
+SIREN.*
+*.pss
+*.pac
+*.bin
+*.sldi
+*.wav
+*.csv
+out_tests/
+ram analysis/
+old/
+siren/voice_catcher.py
+__pycache__/
