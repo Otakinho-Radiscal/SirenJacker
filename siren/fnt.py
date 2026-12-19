@@ -90,7 +90,7 @@ def open_fnt(path: str) -> Fnt:
         d = f.read()
     if path.lower().endswith('.pss'):
         import pss
-        import sldi_unpack as sldi
+        import sldi
         blob = pss.stream(d, pss.DATA)
         if not blob:
             raise ValueError(f'{path} has no data stream (0x90)')
@@ -204,8 +204,9 @@ def cmd_text(a):
     f = open_fnt(a.fnt)
     dic = load_dict(a.dict)
     table = [dic.get(glyph_hash(g), f'{{?{i}}}') for i, g in enumerate(f.glyphs())]
+    pairs = list(zip(f.labels(), f.messages()))  # read first, so errors don't leave an empty file
     with open(a.out, 'w', encoding='utf-8') as out:
-        for lbl, codes in zip(f.labels(), f.messages()):
+        for lbl, codes in pairs:
             out.write(f'[{lbl}]\n{decode(f, codes, table)}\n')
     missing = sum(t.startswith('{?') for t in table)
     print(f'{a.out}: {f.n} messages' + (f'; {missing} unlabeled glyphs' if missing else ''))

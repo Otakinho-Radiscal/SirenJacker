@@ -25,10 +25,10 @@ import wave
 from array import array
 
 import pss
-import sldi_unpack as sldi
+import sldi
 
-SECTOR = 2048  # bytes per channel in each sector
-HALF = 1024
+SECTOR = 2048  # bytes per sector (left half + right half)
+HALF = 1024    # bytes per channel in each sector
 F0 = [0, 60, 115, 98, 122]
 F1 = [0, 0, -52, -55, -60]
 
@@ -114,7 +114,11 @@ def load(pss_path: str) -> list[tuple[str, int]]:
         blob = pss.stream(f.read(), pss.DATA)
     if not blob:
         raise ValueError(f'{pss_path} missing stage package (only present in data01-32)')
-    return voice_index(sldi.decompress(blob))
+    gd = sldi.decompress(blob)
+    if not gd.startswith(b'SirenGameData'):
+        # films (data33-78) carry only a small SLDI that is not a stage package
+        raise ValueError(f'{pss_path} has no stage package (only data01-32 do)')
+    return voice_index(gd)
 
 
 def cmd_list(a):
@@ -125,6 +129,8 @@ def cmd_list(a):
 
 
 def cmd_extract(a):
+    if a.rate <= 0:
+        raise ValueError('--rate must be a positive number of Hz')
     voices = load(a.pss)
     with open(a.str, 'rb') as f:
         s = f.read()
@@ -132,7 +138,7 @@ def cmd_extract(a):
     starts = sorted({sector for _, sector in voices}) + [total]
     for name, sector in voices:
         if sector < 0 or sector >= total:
-            print(f'pulando {name}: setor {sector} fora do {a.str}')
+            print(f'skipping {name}: sector {sector} is outside {a.str}')
             continue
         end = starts[starts.index(sector) + 1]  # runs up to the start of the next clip
         folder, file = os.path.split(name.replace('\\', '/'))
