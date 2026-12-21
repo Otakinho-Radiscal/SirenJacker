@@ -21,6 +21,16 @@ Glyph: 20 x 20 pixels, 4 bits per pixel (low nibble = left pixel).
 Glyphs appear in order of first occurrence. The same character has identical
 pixels across all US files, so a 'glyph hash -> char' dict (JSON) can read any
 US text once built.
+
+Layout (what 'pack' rebuilds byte for byte):
+  0x30         labels, 16 bytes each (name + zeros)
+  after them   offset table, then 0xFF up to a multiple of 16
+  then         messages in order, each padded with 0xFF to 16 bytes  -> A
+  A            glyph block (B bytes); C = A + B rounded up to 16
+  end          0xFF until the file size is 15 mod 16
+The original tool also stored a glyph for the page break mark (a black square)
+at the point where the first 0x7FFD shows up, even though no code draws it.
+Each glyph has a fixed width in US files (the high byte of its code).
 """
 from __future__ import annotations
 
@@ -128,6 +138,182 @@ def decode(f: Fnt, codes: list[int], table: list[str]) -> str:
     return s
 
 
+# --writing
+
+PAGE = 'page'  # key for the page-break glyph in the new glyph list
+
+
+def align16(x: int) -> int:
+    return (x + 15) & ~15
+
+
+def is_control(c: int) -> bool:
+    return 0x7F00 <= c <= 0x7FFF
+
+
+def widths(f: Fnt) -> dict[int, int]:
+    """glyph index -> width byte, learned from the codes (US files only)."""
+    out = {}
+    if f.flag:
+        for codes in f.messages():
+            for c in codes:
+                if not is_control(c):
+                    out.setdefault(c & 0xFF, c >> 8)
+    return out
+
+
+def page_glyph(f: Fnt) -> bytes | None:
+    """The glyph no code uses: the page-break mark (None if there is none)."""
+    used = {c & 0xFF if f.flag else c for codes in f.messages() for c in codes if not is_control(c)}
+    unused = [g for i, g in enumerate(f.glyphs()) if i not in used]
+    return unused[0] if len(unused) == 1 else None
+
+
+def glyph_bank(sources: list[Fnt], dic: dict[str, str]) -> dict[str, tuple[bytes, int | None]]:
+    """char -> (pixels, width). The first source that has a char wins."""
+    bank = {}
+    for f in sources:
+        w = widths(f)
+        for i, g in enumerate(f.glyphs()):
+            ch = dic.get(glyph_hash(g))
+            if ch is not None and ch not in bank:
+                bank[ch] = (g, w.get(i))
+    return bank
+
+
+def read_text(path: str, labels: list[str]) -> list[str]:
+    """Reads a file written by 'text'. Labels must stay the same and in order."""
+    with open(path, encoding='utf-8') as f:
+        s = f.read().replace('\r\n', '\n')
+    bodies, pos = [], 0
+    for i, lbl in enumerate(labels):
+        head = f'[{lbl}]\n'
+        if not s.startswith(head, pos):
+            line = s.count('\n', 0, pos) + 1
+            raise ValueError(f'{path}: expected [{lbl}] at line {line}')
+        start = pos + len(head)
+        if i + 1 < len(labels):
+            end = s.find(f'\n[{labels[i + 1]}]\n', start)
+            if end < 0:
+                raise ValueError(f'{path}: [{labels[i + 1]}] not found after [{lbl}]')
+            pos = end + 1
+        else:
+            end = len(s) - 1 if s.endswith('\n') else len(s)
+            pos = len(s)
+        bodies.append(s[start:end])
+    if pos != len(s):
+        raise ValueError(f'{path}: extra text after the last message')
+    return bodies
+
+
+def tokens(body: str):
+    """Yields chars, control codes (int) and ('glyph', n) for {?n}."""
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if ch == '\n':
+            yield 0x7FFE
+        elif ch == '{':
+            end = body.find('}', i)
+            if end < 0:
+                raise ValueError(f'unclosed {{ in {body[i:i + 20]!r}')
+            tag = body[i + 1:end]
+            if tag == 'page':
+                yield 0x7FFD
+                if body.startswith('\n', end + 1):  # 'text' writes {page} + newline
+                    end += 1
+            elif tag.startswith('?') and tag[1:].isdigit():
+                yield ('glyph', int(tag[1:]))
+            elif len(tag) == 4 and all(c in '0123456789abcdefABCDEF' for c in tag):
+                yield int(tag, 16)
+            else:
+                raise ValueError(f'unknown tag {{{tag}}}')
+            i = end
+        else:
+            yield ch
+        i += 1
+
+
+def build(tpl: Fnt, labels: list[str], bodies: list[str],
+          bank: dict[str, tuple[bytes, int | None]]) -> bytes:
+    """Builds a .fnt like the original tool: same header name and flag as the
+    template, glyphs in order of first use, only the glyphs the text needs."""
+    tpl_glyphs, tpl_widths = tpl.glyphs(), widths(tpl)
+    page = page_glyph(tpl)
+    if page is None and '\u25a0' in bank:  # no page glyph here: borrow the black square
+        page = bank['\u25a0'][0]
+    glyphs, index, missing, msgs = [], {}, set(), []
+
+    def slot(key, pixels):
+        if key not in index:
+            index[key] = len(glyphs)
+            glyphs.append(pixels)
+        return index[key]
+
+    for body in bodies:
+        codes = []
+        for t in tokens(body):
+            if isinstance(t, int):
+                if t == 0x7FFD and page is not None:
+                    slot(PAGE, page)
+                codes.append(t)
+                continue
+            if isinstance(t, tuple):  # {?n}: keep the template's glyph n
+                n = t[1]
+                if n >= len(tpl_glyphs):
+                    raise ValueError(f'{{?{n}}}: the template has only {len(tpl_glyphs)} glyphs')
+                pixels, width = tpl_glyphs[n], tpl_widths.get(n)
+            elif t in bank:
+                pixels, width = bank[t]
+            else:
+                missing.add(t)
+                continue
+            g = slot(glyph_hash(pixels), pixels)
+            if tpl.flag:
+                if width is None:
+                    raise ValueError(f'no width known for {t!r} (it is never used in the source files)')
+                if width == 0x7F:
+                    raise ValueError(f'width 0x7F for {t!r} would look like a control code')
+                codes.append(width << 8 | g)
+            else:
+                codes.append(g)
+        msgs.append(codes)
+    if missing:
+        raise ValueError('no glyph for: ' + ' '.join(sorted(missing)) +
+                         ' (label a file that has them, or add it with --glyphs)')
+    if tpl.flag and len(glyphs) > 256:
+        raise ValueError(f'{len(glyphs)} glyphs, but US codes only fit 256')
+
+    n = len(labels)
+    labels_off = 0x30
+    table_off = labels_off + 16 * n
+    pos = align16(table_off + 2 * n)
+    positions, body_bytes = [], bytearray()
+    for codes in msgs:
+        positions.append(pos // 16 if tpl.flag else pos)
+        m = struct.pack(f'<{len(codes) + 2}H', len(codes), *codes, 0x7FFF)
+        m += b'\xff' * (-len(m) % 16)
+        body_bytes += m
+        pos += len(m)
+    if max(positions, default=0) > 0xFFFF:
+        raise ValueError('text too long: message offsets no longer fit in 16 bits')
+
+    a, b = pos, len(glyphs) * GLYPH_SIZE
+    out = bytearray(tpl.d[:0x14])
+    out += struct.pack('<7I', a, b, align16(a + b), n, labels_off, table_off, tpl.flag)
+    for lbl in labels:
+        raw = lbl.encode('latin1')
+        if len(raw) > 15:
+            raise ValueError(f'label too long: {lbl}')
+        out += raw.ljust(16, b'\0')
+    out += struct.pack(f'<{n}H', *positions)
+    out += b'\xff' * (align16(len(out)) - len(out))
+    out += body_bytes
+    out += b''.join(glyphs)
+    out += b'\xff' * ((15 - len(out) % 16) % 16)
+    return bytes(out)
+
+
 # --lib free PNG
 
 def save_png(path: str, w: int, h: int, px: bytearray) -> None:
@@ -212,6 +398,20 @@ def cmd_text(a):
     print(f'{a.out}: {f.n} messages' + (f'; {missing} unlabeled glyphs' if missing else ''))
 
 
+def cmd_pack(a):
+    tpl = open_fnt(a.fnt)
+    dic = load_dict(a.dict)
+    labels = tpl.labels()
+    bodies = read_text(a.txt, labels)
+    bank = glyph_bank([tpl] + [open_fnt(p) for p in a.glyphs], dic)
+    data = build(tpl, labels, bodies, bank)
+    with open(a.out, 'wb') as out:
+        out.write(data)
+    new = Fnt(data)
+    print(f'{a.out}: {new.n} messages, {len(new.glyphs())} glyphs, '
+          f'{len(data)} bytes (template {len(tpl.d)})')
+
+
 def main():
     ap = argparse.ArgumentParser(description='Reads Forbidden Siren .fnt text files')
     ap.add_argument('-d', '--dict', default='glyphs_us.json', help='glyph dictionary')
@@ -235,6 +435,14 @@ def main():
     p.add_argument('fnt')
     p.add_argument('out', help='.txt file')
     p.set_defaults(f=cmd_text)
+
+    p = sub.add_parser('pack', help='build a .fnt from an edited .txt')
+    p.add_argument('fnt', help='original .fnt or dataNN.pss (header, labels, flag)')
+    p.add_argument('txt', help='edited text, as written by "text"')
+    p.add_argument('out', help='new .fnt file')
+    p.add_argument('-g', '--glyphs', nargs='*', default=[], metavar='SRC',
+                   help='more .fnt/.pss files to take missing characters from')
+    p.set_defaults(f=cmd_pack)
 
     a = ap.parse_args()
     try:
