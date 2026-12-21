@@ -111,6 +111,13 @@ def read_file(iso, e: Entry) -> bytes:
     iso.seek(e.lba * SECTOR)
     return iso.read(e.size)
 
+def write_file(iso, e: Entry, data: bytes) -> None:
+    """Overwrites a file in place. Same size only: the TBL stays as it is."""
+    if len(data) != e.size:
+        raise ValueError(f'{e.name} has {e.size} bytes, new data has {len(data)}')
+    iso.seek(e.lba * SECTOR)
+    iso.write(data)
+
 def matches(e: Entry, name: str | None, ftype: str | None) -> bool:
     low = e.name.lower()
     if name:
@@ -149,8 +156,19 @@ def cmd_extract(a):
             print('extracted', e.name)
         print(f'{len(sel)} files are in {a.out}')
                 
+def cmd_put(a):
+    tbl = parse(open(a.tbl, 'rb').read())
+    sel = [e for e in tbl.entries if matches(e, a.name, None)]
+    if len(sel) != 1:
+        raise ValueError(f'{a.name!r} matches {len(sel)} files, expected 1')
+    with open(a.file, 'rb') as f:
+        data = f.read()
+    with open(a.iso, 'r+b') as iso:  # r+b: read and write, without truncating
+        write_file(iso, sel[0], data)
+    print(f'{sel[0].name} written at LBA {sel[0].lba} ({len(data):,} bytes)')
+
 def main():
-    ap = argparse.ArgumentParser (description='SIREN.TBL: list, check, and extract')
+    ap = argparse.ArgumentParser (description='SIREN.TBL: list, check, extract, and overwrite')
     sub = ap.add_subparsers(dest= 'cmd', required=True)
     p = sub.add_parser('list', help='lists the entries')
     p.add_argument('tbl')
@@ -167,6 +185,13 @@ def main():
     p.add_argument('--name', help='ex.: data01.pss or movie/data01.pss')
     p.add_argument('--type', help='ex.: pss, pac, tm2')
     p.set_defaults(f=cmd_extract)
+
+    p = sub.add_parser('put', help='overwrite a file in the ISO (same size only)')
+    p.add_argument('tbl')
+    p.add_argument('iso')
+    p.add_argument('name', help='ex.: data01.pss')
+    p.add_argument('file')
+    p.set_defaults(f=cmd_put)
     
     a = ap.parse_args()
     try:

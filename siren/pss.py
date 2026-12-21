@@ -76,6 +76,23 @@ def stream(d: bytes, sub: int) -> bytes:
     return b''.join(body for _, sid, s, body in packets(d) if sid == 0xBD and s == sub)
 
 
+def replace_stream(d: bytes, sub: int, new: bytes) -> bytes:
+    """Writes new over the payload of the BD packets of a subtype, in order.
+    The PSS keeps its size: leftover payload is filled with zeros."""
+    out = bytearray(d)
+    pos = 0
+    for p, sid, s, body in packets(d):
+        if sid != 0xBD or s != sub:
+            continue
+        start = p + 9 + d[p + 8] + 4  # same skip as packets(): PES header + FF xx 00 00
+        chunk = new[pos:pos + len(body)]
+        out[start:start + len(body)] = chunk + bytes(len(body) - len(chunk))
+        pos += len(chunk)
+    if pos < len(new):
+        raise ValueError(f'stream 0x{sub:02X} holds {pos} bytes, new data has {len(new)}')
+    return bytes(out)
+
+
 def last_scr(d: bytes) -> float:
     """System Clock Reference (SCR) of the last pack, in seconds: approximates FMV duration."""
     k = d.rfind(b'\x00\x00\x01\xba')
@@ -190,6 +207,18 @@ def cmd_data(a):
     print(f'{a.out}: {len(blob):,} bytes, starts with {blob[:4]!r}')
 
 
+def cmd_put(a):
+    with open(a.pss, 'rb') as f:
+        d = f.read()
+    with open(a.data, 'rb') as f:
+        new = f.read()
+    out = replace_stream(d, DATA, new)
+    with open(a.out, 'wb') as f:
+        f.write(out)
+    room = len(stream(d, DATA))
+    print(f'{a.out}: {len(new):,} of {room:,} bytes used ({room - len(new):,} left as zeros)')
+
+
 def main():
     ap = argparse.ArgumentParser(description='PSS: info, WAV audio, and stage data')
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -207,6 +236,12 @@ def main():
     p.add_argument('pss')
     p.add_argument('out')
     p.set_defaults(f=cmd_data)
+
+    p = sub.add_parser('put', help='replace the stage data stream (keeps the PSS size)')
+    p.add_argument('pss')
+    p.add_argument('data', help='new SLDI')
+    p.add_argument('out')
+    p.set_defaults(f=cmd_put)
 
     a = ap.parse_args()
     try:
