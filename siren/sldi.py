@@ -135,3 +135,21 @@ def compress(data: bytes, depth: int = DEPTH) -> bytes:
     _literals(out, data, lit, size)
     struct.pack_into('<I', out, 8, len(out))
     return bytes(out)
+
+
+def fit(comp: bytes, room: int) -> bytes:
+    """Pads an SLDI to exactly `room` bytes, the size of the PSS data stream.
+
+    The loading FMV (US 0x1FC23C) can only be skipped with START when the bytes
+    received equal the size at +0x08, and it counts whole packets. So +0x08 must
+    be the full stream size, as on the disc; otherwise the whole FMV plays (~1 min).
+    The padding is 0x40 tokens (a run of 0 literals: reads 1 byte, writes nothing)
+    right after the header, not zeros at the end: the game decompresses in place
+    (0x1D7DB8) with the compressed data moved to the end of the buffer, and padding
+    at the start keeps the reader the same distance ahead of the writer."""
+    extra = room - len(comp)
+    if extra < 0:
+        raise ValueError(f'SLDI has {len(comp):,} bytes, the stream holds only {room:,}')
+    out = bytearray(comp[:0x10]) + b'\x40' * extra + comp[0x10:]
+    struct.pack_into('<I', out, 8, room)
+    return bytes(out)

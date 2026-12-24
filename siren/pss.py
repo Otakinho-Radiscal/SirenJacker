@@ -208,15 +208,16 @@ def cmd_data(a):
 
 
 def cmd_put(a):
+    import sldi
     with open(a.pss, 'rb') as f:
         d = f.read()
     with open(a.data, 'rb') as f:
         new = f.read()
-    out = replace_stream(d, DATA, new)
+    room = len(stream(d, DATA))
+    out = replace_stream(d, DATA, sldi.fit(new, room))   # the SLDI must fill the stream
     with open(a.out, 'wb') as f:
         f.write(out)
-    room = len(stream(d, DATA))
-    print(f'{a.out}: {len(new):,} of {room:,} bytes used ({room - len(new):,} left as zeros)')
+    print(f'{a.out}: {len(new):,} bytes, padded to {room:,} ({room - len(new):,} bytes of 0x40)')
 
 
 def main():
